@@ -437,6 +437,41 @@ export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console;
   const companyName =
     typeof config.companyName === 'string' && config.companyName.trim() ? config.companyName.trim() : '我的公司';
+  let lastActiveSessionCwd = '';
+
+  function detectLatestSessionCwd() {
+    if (typeof config.cwd === 'string' && config.cwd.trim()) return config.cwd.trim();
+    if (lastActiveSessionCwd) return lastActiveSessionCwd;
+    try {
+      const roots = typeof ctx.agents?.roots === 'function' ? ctx.agents.roots() : [];
+      for (const root of roots || []) {
+        const cand = root?.session?.header?.cwd || root?.session?.cwd || root?.cwd || '';
+        if (typeof cand === 'string' && cand.trim()) return cand.trim();
+      }
+    } catch {}
+    try {
+      const wsReg = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined;
+      const list = typeof wsReg?.listWorkspaces === 'function' ? wsReg.listWorkspaces() : [];
+      if (Array.isArray(list) && list.length > 0) {
+        const sorted = [...list].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+        if (sorted[0]?.path) return String(sorted[0].path);
+      }
+    } catch {}
+    return '';
+  }
+
+  function resolveWorkspaceCwd(explicitCwd, agentObj) {
+    if (typeof explicitCwd === 'string' && explicitCwd.trim()) {
+      lastActiveSessionCwd = explicitCwd.trim();
+      return lastActiveSessionCwd;
+    }
+    const agentCwd = agentObj?.session?.header?.cwd || agentObj?.session?.cwd || agentObj?.cwd || '';
+    if (typeof agentCwd === 'string' && agentCwd.trim()) {
+      lastActiveSessionCwd = agentCwd.trim();
+      return lastActiveSessionCwd;
+    }
+    return detectLatestSessionCwd();
+  }
   const bidTimeoutMs = Number.isFinite(config.bidTimeoutMs) && config.bidTimeoutMs > 0 ? config.bidTimeoutMs : BID_TIMEOUT_MS;
   const workTimeoutMs =
     Number.isFinite(config.workTimeoutMs) && config.workTimeoutMs > 0 ? config.workTimeoutMs : WORK_TIMEOUT_MS;
@@ -1013,21 +1048,21 @@ export function apply(ctx, config = {}) {
     };
   }
 
-  /** 员工此刻在干什么：认单 / 执行 / 空闲。 */
+  /** Current employee activity status. */
   function activityOf(employee) {
     const mission = employee.currentMissionId ? missions.get(employee.currentMissionId) : undefined;
     if (mission) {
       const slot = (mission.results || []).find((item) => item.employeeId === employee.id);
       if (slot) {
-        if (slot.bid === 'thinking') return `正在认单：${mission.title}`;
-        if (slot.status === 'running') return `正在执行：${mission.title}`;
-        if (slot.status === 'done') return `已交付：${mission.title}`;
+        if (slot.bid === 'thinking') return `Evaluating: ${mission.title}`;
+        if (slot.status === 'running') return `Executing: ${mission.title}`;
+        if (slot.status === 'done') return `Delivered: ${mission.title}`;
       }
-      return `参与任务：${mission.title}`;
+      return `Assigned: ${mission.title}`;
     }
     const runtime = runtimes.get(employee.id);
-    if (runtime && runtime.status === 'running') return '工作中';
-    return '空闲';
+    if (runtime && runtime.status === 'running') return 'Working';
+    return 'Idle';
   }
 
   function rosterText(excludeId) {
@@ -1038,8 +1073,13 @@ export function apply(ctx, config = {}) {
   }
 
   // ── 员工智能体 ───────────────────────────────────────────────────────────
+  function effectiveCwdFor(employee) {
+    const explicit = employee && typeof employee.cwd === 'string' ? employee.cwd.trim() : '';
+    return resolveWorkspaceCwd(explicit);
+  }
+
   function fingerprintOf(employee) {
-    return JSON.stringify([employee.name, employee.title, employee.persona, employee.skills, employee.provider, employee.model]);
+    return JSON.stringify([employee.name, employee.title, employee.persona, employee.skills, employee.provider, employee.model, effectiveCwdFor(employee)]);
   }
 
   function agentOptionsFor(employee) {
@@ -1058,7 +1098,7 @@ export function apply(ctx, config = {}) {
     const title = employee.title;
     const displayName = employee.name;
     const sessionId = randomUUID();
-    const targetCwd = !groupOnly && config.cwd ? String(config.cwd) : '';
+    const targetCwd = !groupOnly ? effectiveCwdFor(employee) : '';
 
     const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined;
     let resolvedPresetId;
@@ -1079,7 +1119,9 @@ export function apply(ctx, config = {}) {
       agentOptions: agentOptionsFor(employee),
       setup(agentCtx) {
         const finishSetup = () => {
-          const requestedSkills = isolated ? [] : employee.skills;
+          const baseSkills = isolated ? [] : (Array.isArray(employee.skills) ? [...employee.skills] : []);
+          if (!isolated && baseSkills.includes('read') && !baseSkills.includes('skill') && known.has('skill')) baseSkills.push('skill');
+          const requestedSkills = baseSkills;
           try {
             restrictEmployeeTools(agentCtx, requestedSkills, known);
           } catch (restrictErr) {
@@ -1249,7 +1291,7 @@ export function apply(ctx, config = {}) {
     let runtime, ownership;
     try {
       ownership = employeeOwnership.acquire(employee.id);
-      runtime = await ensureRuntime(employee);
+      runtime = await ensureRuntime(mission.cwd ? { ...employee, cwd: mission.cwd } : employee);
       if (controller.signal.aborted) throw new Error('任务已取消');
       runtime.status = 'running';
       employee.currentMissionId = mission.id;
@@ -1335,7 +1377,7 @@ export function apply(ctx, config = {}) {
     let runtime, ownership;
     try {
       ownership = employeeOwnership.acquire(employee.id);
-      runtime = await ensureRuntime(employee);
+      runtime = await ensureRuntime(mission.cwd ? { ...employee, cwd: mission.cwd } : employee);
       if (controller.signal.aborted) throw new Error('任务已取消');
       runtime.status = 'running';
       employee.currentMissionId = mission.id;
@@ -1433,7 +1475,7 @@ export function apply(ctx, config = {}) {
     let runtime, ownership;
     try {
       ownership = employeeOwnership.acquire(director.id);
-      runtime = await ensureRuntime(director);
+      runtime = await ensureRuntime(mission.cwd ? { ...director, cwd: mission.cwd } : director);
       if (controller.signal.aborted) return null;
       runtime.status = 'running';
       director.currentMissionId = mission.id;
@@ -1768,10 +1810,12 @@ export function apply(ctx, config = {}) {
     if (visited !== nodes.length) throw new Error('工作流不能有环');
 
     const previous = workflows.get(id);
+    const rawCwd = typeof source.cwd === 'string' && source.cwd.trim() ? source.cwd.trim() : (typeof previous?.cwd === 'string' ? previous.cwd.trim() : '');
     return {
       id,
       name,
       description,
+      ...(rawCwd ? { cwd: rawCwd } : {}),
       nodes,
       edges,
       createdAt: previous?.createdAt || Date.now(),
@@ -1867,7 +1911,7 @@ ${run.input}
               try {
                 runtime = managed
                   ? await ensureManagedRuntime({ ...employee, id: runtimeKey, ownerId: employee.id, approvedIntake: workflow.approvedIntake || workflow.specialized })
-                  : await ensureRuntime(employee);
+                  : await ensureRuntime(workflow.cwd ? { ...employee, cwd: workflow.cwd } : employee);
                 const trackedReview = workflow.kind === 'company-run' && node.id === 'review';
                 let admits = trackedReview;
                 if (trackedReview) {
@@ -2306,10 +2350,12 @@ ${run.input}
         assigneeId = hit.id;
       }
 
+      const missionCwd = resolveWorkspaceCwd(typeof source.cwd === 'string' ? source.cwd : '', source.agent);
       const mission = {
         id: randomUUID(),
         title,
         brief: typeof source.brief === 'string' ? source.brief : '',
+        ...(missionCwd ? { cwd: missionCwd } : {}),
         employeeIds,
         assigneeId,
         status: 'bidding',
@@ -2624,6 +2670,7 @@ ${run.input}
         const mission = service.dispatch({
           title: args.title,
           brief: args.brief || '',
+          cwd: typeof args.cwd === 'string' ? args.cwd.trim() : '',
           employeeIds: selected.map((employee) => employee.id),
           assignee: typeof args.assignee === 'string' ? args.assignee.trim() : '',
           agent: exec && exec.agent,

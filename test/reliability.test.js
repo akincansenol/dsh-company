@@ -353,3 +353,51 @@ test('spawnEmployeeAgent mounts agentPresets, adapts 0.3.0 restrict(), and masks
   assert.equal(maskReleased, true);
   assert.ok(sections.some((s) => s.name === 'company:persona:emp-1'));
 });
+
+test('dynamic workspace cwd recycles employee runtime across repos and inherits active session cwd', async () => {
+  const routes = new Map();
+  const cwds = [];
+  let disposedCount = 0;
+  apply({
+    logger: { warn() {} },
+    get() { return undefined; },
+    effect(fn) { fn(); },
+    tools: { schemas: () => [{ name: 'read', description: '' }, { name: 'skill', description: '' }], register() { return () => {}; } },
+    connection: { fetch: { register(r) { routes.set(r.path, r); return () => {}; } } },
+    systemPrompt: { section() { return () => {}; } },
+    sessions: {},
+    commands: { register() { return () => {}; } },
+    agents: {
+      async create(opts) {
+        cwds.push(opts.meta?.cwd || '');
+        const events = [];
+        return {
+          dispose: async () => { disposedCount += 1; },
+          agent: {
+            status: 'idle',
+            session: { id: 's-' + cwds.length, get seq() { return events.length; }, snapshotEvents: (from) => events.slice(from) },
+            followup() {
+              events.push(
+                { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done' }] } } },
+                { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+              );
+            },
+            cancel() {},
+          },
+        };
+      },
+    },
+  }, { companyName: 'Test Co', workTimeoutMs: 500 });
+  const post = async (route, body = {}) => (await routes.get('/api/dsh-company/' + route).fetch({ json: async () => body })).json();
+  await post('hire', { id: 'emp-cwd', name: 'Lin', role: 'engineer', skills: ['read'] });
+  const st0 = await post('state');
+  assert.equal(st0.value.employees.find((e) => e.id === 'emp-cwd').activity, 'Idle');
+  const d1 = await post('dispatch', { title: 'Repo A', cwd: '/tmp/repo-a', employeeIds: ['emp-cwd'], assignee: 'emp-cwd' });
+  assert.equal(d1.ok, true);
+  for (let i = 0; i < 50; i++) { const s = await post('state'); if (s.value.missions.find((m) => m.id === d1.value.id)?.status === 'done') break; await new Promise((r) => setTimeout(r, 15)); }
+  const d2 = await post('dispatch', { title: 'Repo B', cwd: '/tmp/repo-b', employeeIds: ['emp-cwd'], assignee: 'emp-cwd' });
+  assert.equal(d2.ok, true);
+  for (let i = 0; i < 50; i++) { const s = await post('state'); if (s.value.missions.find((m) => m.id === d2.value.id)?.status === 'done') break; await new Promise((r) => setTimeout(r, 15)); }
+  assert.deepEqual(cwds, ['/tmp/repo-a', '/tmp/repo-b']);
+  assert.equal(disposedCount, 1);
+});
