@@ -401,3 +401,71 @@ test('dynamic workspace cwd recycles employee runtime across repos and inherits 
   assert.deepEqual(cwds, ['/tmp/repo-a', '/tmp/repo-b']);
   assert.equal(disposedCount, 1);
 });
+
+test('spawnEmployeeAgent attaches session to workspaceRegistry, renames session, and uses English prompts', async () => {
+  const routes = new Map();
+  const attached = [];
+  const renamed = [];
+  const prompts = [];
+  apply({
+    logger: { warn() {} },
+    get(name) {
+      if (name === 'workspaceRegistry') {
+        return { resolveByPath: async (p) => ({ attachSession: async (sid) => attached.push({ p, sid }) }) };
+      }
+      if (name === 'sessionTitle') {
+        return { rename: (sess, title) => renamed.push({ id: sess.id, title }) };
+      }
+      return undefined;
+    },
+    effect(fn) { fn(); },
+    tools: { schemas: () => [{ name: 'read', description: '' }], register() { return () => {}; } },
+    connection: { fetch: { register(r) { routes.set(r.path, r); return () => {}; } } },
+    systemPrompt: { section() { return () => {}; } },
+    sessions: {},
+    commands: { register() { return () => {}; } },
+    agents: {
+      async create(opts) {
+        const events = [];
+        const sess = { id: opts.sessionId, get seq() { return events.length; }, snapshotEvents: (from) => events.slice(from) };
+        return {
+          dispose: async () => {},
+          agent: {
+            status: 'idle',
+            session: sess,
+            followup(msg) {
+              prompts.push(JSON.stringify(msg));
+              events.push(
+                { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'English deliverable' }] } } },
+                { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+              );
+            },
+            cancel() {},
+          },
+        };
+      },
+    },
+  }, { companyName: 'Acme', workTimeoutMs: 500 });
+  const post = async (route, body = {}) => (await routes.get('/api/dsh-company/' + route).fetch({ json: async () => body })).json();
+  await post('hire', { id: 'emp-en', name: 'Technical Director', role: 'techlead', skills: ['read'] });
+  const saved = await post('workflow-save', {
+    id: 'wf-en-test',
+    name: 'English Audit',
+    cwd: '/tmp/ws-en',
+    nodes: [
+      { id: 'start', type: 'start', title: 'Start' },
+      { id: 'step1', type: 'employee', title: 'Inspect', employeeId: 'emp-en', instruction: 'Audit {{input}}' },
+    ],
+    edges: [{ id: 'e1', source: 'start', target: 'step1' }],
+  });
+  assert.equal(saved.ok, true);
+  const run = await post('workflow-run', { id: 'wf-en-test', input: 'repo' });
+  assert.equal(run.ok, true);
+  for (let i = 0; i < 50; i++) { const s = await post('state'); if (s.value.workflows.find((w) => w.id === 'wf-en-test')?.lastRun?.status === 'done') break; await new Promise((r) => setTimeout(r, 15)); }
+  assert.equal(attached.length, 1);
+  assert.equal(attached[0].p, '/tmp/ws-en');
+  assert.equal(renamed.length, 1);
+  assert.equal(renamed[0].title, 'Acme · Technical Director');
+  assert.ok(prompts[0].includes('You are executing node'));
+  assert.ok(!prompts[0].includes('你在公司'));
+});

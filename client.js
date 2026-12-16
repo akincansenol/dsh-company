@@ -1756,6 +1756,38 @@ window.__ModuleLoader__.load({
         h('button',{className:'dsc-btn','data-kind':'primary',disabled:busy || status==='running' || !input.trim() || workflow.kind==='company-run',onClick:startTemplate},t('fixedRunNow')),
         runError?h('p',{role:'alert'},runError):null,
         lastRun?.nodeRuns?.length ? h('p',{role:'status'},`${t('workflowSettled')} ${lastRun.nodeRuns.filter(n=>['done','failed','skipped','cancelled'].includes(n.status)).length}/${lastRun.nodeRuns.length}`):null,
+        (() => {
+          const workerSlots = (lastRun?.nodeRuns || []).filter((slot) => {
+            const nodeDef = nodes.find((n) => n.id === slot.nodeId);
+            return (nodeDef?.type || slot.type) !== 'start' && (slot.output || slot.error || slot.status === 'running');
+          });
+          if (!workerSlots.length) return null;
+          return h(
+            'details',
+            { open: status === 'done' || status === 'failed', style: { marginTop: 8, border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28))', borderRadius: 8, padding: '8px 10px', background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.08))' } },
+            h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600 } }, `Run deliverables (${workerSlots.filter((s) => s.status === 'done').length}/${workerSlots.length})`),
+            h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 } },
+              workerSlots.map((slot, idx) => {
+                const nodeDef = nodes.find((n) => n.id === slot.nodeId);
+                const label = nodeDef?.title || slot.nodeId;
+                const bodyText = slot.error ? `Error: ${slot.error}` : (slot.output || 'Running...');
+                return h(
+                  'details',
+                  { key: slot.nodeId, open: idx === workerSlots.length - 1 || slot.status === 'failed', style: { border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.24))', borderRadius: 6, padding: '6px 8px', background: 'var(--dsw-alias-bg-layer-1, Canvas)' } },
+                  h(
+                    'summary',
+                    { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 } },
+                    h('span', null, label),
+                    h('span', { className: 'dsc-badge', 'data-s': slot.status }, t(slot.status) || slot.status),
+                  ),
+                  h('pre', { style: { marginTop: 6, maxHeight: 360, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 12, lineHeight: 1.55 } }, bodyText),
+                );
+              }),
+            ),
+          );
+        })(),
         h(
           'div',
           { className: 'dsc-card-actions' },
